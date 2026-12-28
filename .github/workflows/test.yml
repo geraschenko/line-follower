@@ -1,0 +1,35 @@
+# Runs the checks on every platform line-follower supports. The package
+# depends on how each operating system reports file changes and renames
+# (src/line-follower.ts), and development happens on Linux only, so this
+# is the one place the macOS and Windows behaviour is checked.
+name: test
+
+on:
+  push:
+  pull_request:
+  # The "Run workflow" button, for a run without a push.
+  workflow_dispatch:
+
+jobs:
+  test:
+    strategy:
+      # One platform's failure says nothing about the others: let each
+      # finish.
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          # The lowest major that `engines` in package.json allows.
+          node-version: 22
+          cache: npm
+      # `npm ci` also builds, through the `prepare` script.
+      - run: npm ci
+      - run: npm run check
+      - run: npm run lint
+      # Formatting is checked locally by `npm run presubmit`: treefmt is
+      # not installed on the runners.
+      - run: npm test
