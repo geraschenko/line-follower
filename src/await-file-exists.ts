@@ -9,7 +9,11 @@ export async function awaitFileExists(
   signal?: AbortSignal,
 ): Promise<void> {
   while (!existsSync(filePath)) {
-    await awaitProgress(nearestExistingAncestor(filePath), filePath, signal);
+    await awaitDirectoryChange(
+      nearestExistingAncestor(filePath),
+      filePath,
+      signal,
+    );
   }
 }
 
@@ -24,7 +28,7 @@ function nearestExistingAncestor(filePath: string): string {
 /** Resolves on any change in dir, or at once if progress already happened:
  *  the file exists, or a deeper ancestor than dir does. The caller re-derives
  *  where to look. */
-function awaitProgress(
+function awaitDirectoryChange(
   dir: string,
   filePath: string,
   signal: AbortSignal | undefined,

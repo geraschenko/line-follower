@@ -110,8 +110,8 @@ test("delivers every line of a burst of appends", options, async (t) => {
   const r = recorder();
   const follower = followLines(path, r.onEvent);
   t.after(() => follower.close());
-  const expected = Array.from({ length: 5_000 }, (_, i) => `line ${i}`);
-  for (const [i, text] of expected.entries()) {
+  const expectedTexts = Array.from({ length: 5_000 }, (_, i) => `line ${i}`);
+  for (const [i, text] of expectedTexts.entries()) {
     appendFileSync(path, `${text}\n`);
     if (i % 50 === 0) {
       // Let the follower run mid-burst, so later appends land while it is
@@ -119,8 +119,8 @@ test("delivers every line of a burst of appends", options, async (t) => {
       await new Promise(setImmediate);
     }
   }
-  await r.until(lineWithText(expected.at(-1)!));
-  assert.deepEqual(r.texts(), expected);
+  await r.until(lineWithText(expectedTexts.at(-1)!));
+  assert.deepEqual(r.texts(), expectedTexts);
 });
 
 // Rule 3.
@@ -452,10 +452,10 @@ test("fails when the path no longer exists; drain throws the failure", (t) => {
   follower.drain();
   unlinkSync(path);
   assert.throws(() => follower.drain(), /no longer exists/);
-  const failed = r.events.at(-1);
-  assert.equal(failed?.kind, "failed");
+  const failedEvent = r.events.at(-1);
+  assert.equal(failedEvent?.kind, "failed");
   follower.drain(); // no-op after failure
-  assert.equal(r.events.at(-1), failed);
+  assert.equal(r.events.at(-1), failedEvent);
 });
 
 test("close from inside onEvent stops delivery", (t) => {

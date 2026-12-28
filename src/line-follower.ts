@@ -59,7 +59,7 @@ export interface FollowOptions {
 
 /** Throws if filePath can't be opened or watched, or if the platform cannot
  *  follow a descriptor and `options` asks for it. Delivers no events
- *  synchronously; the first lines arrive on the first wake or drain().
+ *  synchronously; the first lines arrive on the background loop's first step or drain().
  *
  *  The default follows the path: a path is what the caller gives, it works
  *  on every platform, and it is what surviving a replacement means. */
@@ -89,19 +89,19 @@ interface WatchedFile {
    *  where a replacement is looked for. */
   filePath: string;
   fd: number;
-  identity: FileIdentity;
+  fileIdentity: FileIdentity;
   watcher: FSWatcher;
 }
 
 /** The follower's position in the file it has open. A step may push into
- *  `reader` and return a new cursor sharing it; the old cursor is then
+ *  `lineReader` and return a new cursor sharing it; the old cursor is then
  *  stale. */
 interface Cursor {
-  file: WatchedFile;
-  /** Holds the torn suffix of the bytes before `offset`. */
-  reader: LineReader;
-  /** Bytes of `file` consumed so far. */
-  offset: number;
+  watchedFile: WatchedFile;
+  /** Holds the torn suffix of the bytes before `byteOffset`. */
+  lineReader: LineReader;
+  /** Bytes of `watchedFile` consumed so far. */
+  byteOffset: number;
 }
 
 /** No events means there was nothing to do. */
@@ -114,8 +114,8 @@ function sameFile(a: FileIdentity, b: FileIdentity): boolean {
   return a.dev === b.dev && a.ino === b.ino;
 }
 
-function startOf(file: WatchedFile): Cursor {
-  return { file, reader: new LineReader(), offset: 0 };
+function cursorAtStart(file: WatchedFile): Cursor {
+  return { watchedFile: file, lineReader: new LineReader(), byteOffset: 0 };
 }
 
 /** Open, then watch, then check that the path still names the opened file:
@@ -136,14 +136,14 @@ function openWatchedFile(
       throw error;
     }
     const { dev, ino } = fstatSync(fd, { bigint: true });
-    const pathIdentity = statSync(filePath, {
+    const pathStats = statSync(filePath, {
       bigint: true,
       throwIfNoEntry: false,
     });
-    if (pathIdentity !== undefined && sameFile({ dev, ino }, pathIdentity)) {
-      return { filePath, fd, identity: { dev, ino }, watcher };
+    if (pathStats !== undefined && sameFile({ dev, ino }, pathStats)) {
+      return { filePath, fd, fileIdentity: { dev, ino }, watcher };
     }
-    closeWatchedFile({ filePath, fd, identity: { dev, ino }, watcher });
+    closeWatchedFile({ filePath, fd, fileIdentity: { dev, ino }, watcher });
   }
 }
 
@@ -168,49 +168,49 @@ function closeWatchedFile(file: WatchedFile): void {
  *  its end first. Throws filesystem errors. Each step works from the
  *  cursor alone, so drain() and the background loop can interleave
  *  between steps. */
-function step(
+function nextStep(
   cursor: Cursor,
   reopen: () => WatchedFile,
   rewatch: (file: WatchedFile) => WatchedFile | undefined,
 ): Step {
-  const filePath = cursor.file.filePath;
-  const size = fstatSync(cursor.file.fd).size;
-  if (size < cursor.offset) {
-    // The same file, cut short in place: `size` is the open file's, not
+  const filePath = cursor.watchedFile.filePath;
+  const fileSize = fstatSync(cursor.watchedFile.fd).size;
+  if (fileSize < cursor.byteOffset) {
+    // The same file, cut short in place: `fileSize` is the open file's, not
     // that of whatever the path names. A shorter file at the path is a
     // replacement, below.
     return {
-      cursor: startOf(cursor.file),
+      cursor: cursorAtStart(cursor.watchedFile),
       events: [{ kind: "restart", cause: "truncated" }],
     };
   }
-  if (size > cursor.offset) {
-    return readChunk(cursor, size);
+  if (fileSize > cursor.byteOffset) {
+    return readStep(cursor, fileSize);
   }
-  const pathIdentity = statSync(filePath, {
+  const pathStats = statSync(filePath, {
     bigint: true,
     throwIfNoEntry: false,
   });
   if (
-    pathIdentity !== undefined &&
-    sameFile(pathIdentity, cursor.file.identity)
+    pathStats !== undefined &&
+    sameFile(pathStats, cursor.watchedFile.fileIdentity)
   ) {
     return { cursor, events: [] };
   }
-  const renamedFile = rewatch(cursor.file);
+  const renamedFile = rewatch(cursor.watchedFile);
   if (renamedFile !== undefined) {
     return {
-      cursor: { ...cursor, file: renamedFile },
+      cursor: { ...cursor, watchedFile: renamedFile },
       events: [{ kind: "renamed", filePath: renamedFile.filePath }],
     };
   }
-  if (pathIdentity === undefined) {
+  if (pathStats === undefined) {
     throw new Error(`${filePath} no longer exists`);
   }
-  const replacement = reopen();
-  closeWatchedFile(cursor.file);
+  const replacementFile = reopen();
+  closeWatchedFile(cursor.watchedFile);
   return {
-    cursor: startOf(replacement),
+    cursor: cursorAtStart(replacementFile),
     events: [{ kind: "restart", cause: "replaced" }],
   };
 }
@@ -221,11 +221,11 @@ const REWATCH_ATTEMPTS = 3;
 
 /** Whether `filePath` names the open file. */
 function namesFile(filePath: string, file: WatchedFile): boolean {
-  const pathIdentity = statSync(filePath, {
+  const pathStats = statSync(filePath, {
     bigint: true,
     throwIfNoEntry: false,
   });
-  return pathIdentity !== undefined && sameFile(pathIdentity, file.identity);
+  return pathStats !== undefined && sameFile(pathStats, file.fileIdentity);
 }
 
 /** The open file watched at the path it has now, with its old watcher
@@ -268,30 +268,32 @@ function rewatchOpenFile(
 }
 
 /** The step for unread bytes: reads up to one chunk of the bytes between
- *  the cursor and `size`, the open file's size. */
-function readChunk(cursor: Cursor, size: number): Step {
-  const buffer = Buffer.alloc(Math.min(MAX_READ_BYTES, size - cursor.offset));
+ *  the cursor and `fileSize`, the open file's size. */
+function readStep(cursor: Cursor, fileSize: number): Step {
+  const buffer = Buffer.alloc(
+    Math.min(MAX_READ_BYTES, fileSize - cursor.byteOffset),
+  );
   const bytesRead = readSync(
-    cursor.file.fd,
+    cursor.watchedFile.fd,
     buffer,
     0,
     buffer.length,
-    cursor.offset,
+    cursor.byteOffset,
   );
   if (bytesRead === 0) {
     return { cursor, events: [] };
   }
-  const offset = cursor.offset + bytesRead;
-  const lines = cursor.reader.push(buffer.subarray(0, bytesRead));
+  const endOffset = cursor.byteOffset + bytesRead;
+  const lines = cursor.lineReader.push(buffer.subarray(0, bytesRead));
   return {
-    cursor: { ...cursor, offset },
+    cursor: { ...cursor, byteOffset: endOffset },
     events: [
       // `read` comes last so that a consumer acting on it acts after this
       // read's lines: one that tells its scheduler "more is coming" when
       // !atEnd must say so after sending them, or their own arrival would
       // end the wait.
       ...lines.map((line): FollowEvent => ({ kind: "line", line })),
-      { kind: "read", endOffset: offset, atEnd: offset === size },
+      { kind: "read", endOffset: endOffset, atEnd: endOffset === fileSize },
     ],
   };
 }
@@ -302,8 +304,8 @@ class Follower implements LineFollower {
   private readonly onEvent: (event: FollowEvent) => void;
   private readonly followTarget: FollowTarget;
   private cursor: Cursor;
-  private loopScheduled = false;
-  private closed = false;
+  private isBackgroundLoopActive = false;
+  private isClosed = false;
   private failure: Error | undefined;
 
   constructor(
@@ -313,16 +315,16 @@ class Follower implements LineFollower {
   ) {
     this.onEvent = onEvent;
     this.followTarget = followTarget;
-    this.cursor = startOf(this.openFile(filePath));
-    this.wake();
+    this.cursor = cursorAtStart(this.openFile(filePath));
+    this.startBackgroundLoop();
   }
 
   drain(): void {
-    if (this.closed) {
+    if (this.isClosed) {
       return;
     }
     try {
-      while (this.deliverStep());
+      while (this.deliverNextStep());
     } catch (error) {
       this.close();
       throw error;
@@ -333,17 +335,17 @@ class Follower implements LineFollower {
   }
 
   close(): void {
-    if (this.closed) {
+    if (this.isClosed) {
       return;
     }
-    this.closed = true;
-    closeWatchedFile(this.cursor.file);
+    this.isClosed = true;
+    closeWatchedFile(this.cursor.watchedFile);
   }
 
   private openFile(filePath: string): WatchedFile {
     return openWatchedFile(
       filePath,
-      () => this.wake(),
+      () => this.startBackgroundLoop(),
       (error) => this.fail(error),
     );
   }
@@ -357,66 +359,66 @@ class Follower implements LineFollower {
       case "descriptor":
         return rewatchOpenFile(
           file,
-          () => this.wake(),
+          () => this.startBackgroundLoop(),
           (error) => this.fail(error),
         );
     }
   }
 
-  private wake(): void {
-    if (!this.loopScheduled && !this.closed) {
-      this.loopScheduled = true;
-      setImmediate(() => this.backgroundStep());
+  private startBackgroundLoop(): void {
+    if (!this.isBackgroundLoopActive && !this.isClosed) {
+      this.isBackgroundLoopActive = true;
+      setImmediate(() => this.runBackgroundStep());
     }
   }
 
   /** One step per turn of the event loop, so a large read never holds it
    *  for more than a chunk. */
-  private backgroundStep(): void {
-    let more: boolean;
+  private runBackgroundStep(): void {
+    let shouldStepAgain: boolean;
     try {
-      more = this.deliverStep();
+      shouldStepAgain = this.deliverNextStep();
     } catch (error) {
-      this.loopScheduled = false;
+      this.isBackgroundLoopActive = false;
       this.close();
       throw error;
     }
-    if (more) {
-      setImmediate(() => this.backgroundStep());
+    if (shouldStepAgain) {
+      setImmediate(() => this.runBackgroundStep());
     } else {
-      this.loopScheduled = false;
+      this.isBackgroundLoopActive = false;
     }
   }
 
   /** Takes one step and delivers its events. Returns whether to step
    *  again. Throws only what onEvent throws. */
-  private deliverStep(): boolean {
-    if (this.closed) {
+  private deliverNextStep(): boolean {
+    if (this.isClosed) {
       return false;
     }
-    let next: Step;
+    let step: Step;
     try {
-      next = step(
+      step = nextStep(
         this.cursor,
-        () => this.openFile(this.cursor.file.filePath),
+        () => this.openFile(this.cursor.watchedFile.filePath),
         (file) => this.rewatchFile(file),
       );
     } catch (error) {
       this.fail(error);
       return false;
     }
-    this.cursor = next.cursor;
-    for (const event of next.events) {
-      if (this.closed) {
+    this.cursor = step.cursor;
+    for (const event of step.events) {
+      if (this.isClosed) {
         return false;
       }
       this.onEvent(event);
     }
-    return next.events.length > 0 && !this.closed;
+    return step.events.length > 0 && !this.isClosed;
   }
 
   private fail(error: unknown): void {
-    if (this.closed) {
+    if (this.isClosed) {
       return;
     }
     this.failure = error instanceof Error ? error : new Error(String(error));

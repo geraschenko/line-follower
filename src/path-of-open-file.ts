@@ -20,7 +20,7 @@ const LSOF_TIMEOUT_MS = 1_000;
 
 /** The function that answers `pathOfOpenFile` on `platform`; undefined
  *  where the platform has no answer. May throw. */
-function pathOfOpenFileOn(
+function pathOfOpenFileLookupFor(
   platform: NodeJS.Platform,
 ): ((fd: number) => string | undefined) | undefined {
   switch (platform) {
@@ -33,10 +33,10 @@ function pathOfOpenFileOn(
   }
 }
 
-const pathOfOpenFileHere = pathOfOpenFileOn(process.platform);
+const pathOfOpenFileLookup = pathOfOpenFileLookupFor(process.platform);
 
 /** Whether this platform can say where an open file is. */
-export const isPathOfOpenFileSupported = pathOfOpenFileHere !== undefined;
+export const isPathOfOpenFileSupported = pathOfOpenFileLookup !== undefined;
 
 /** The path the open file `fd` has now. Undefined where the platform gives
  *  no answer or the lookup failed. The path of a deleted file names no
@@ -44,7 +44,7 @@ export const isPathOfOpenFileSupported = pathOfOpenFileHere !== undefined;
  *  it has open. */
 export function pathOfOpenFile(fd: number): string | undefined {
   try {
-    return pathOfOpenFileHere?.(fd);
+    return pathOfOpenFileLookup?.(fd);
   } catch {
     return undefined;
   }

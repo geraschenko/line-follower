@@ -21,8 +21,8 @@ const NEWLINE = "\n".charCodeAt(0);
 export class LineReader {
   /** The torn suffix, one piece per push that extended it. */
   private tornPieces: Buffer[] = [];
-  private tornLength = 0;
-  private lineNumber = 0;
+  private tornByteLength = 0;
+  private lineCount = 0;
   private bytesPushed = 0;
 
   push(chunk: Buffer): Line[] {
@@ -31,37 +31,37 @@ export class LineReader {
     const lines: Line[] = [];
     let lineStart = 0;
     for (
-      let lineEnd = chunk.indexOf(NEWLINE);
-      lineEnd !== -1;
-      lineEnd = chunk.indexOf(NEWLINE, lineStart)
+      let newlineIndex = chunk.indexOf(NEWLINE);
+      newlineIndex !== -1;
+      newlineIndex = chunk.indexOf(NEWLINE, lineStart)
     ) {
       // Only the chunk's first line can continue the torn suffix.
-      const tornLength = this.tornLength;
+      const tornByteLength = this.tornByteLength;
       const text =
-        tornLength === 0
-          ? chunk.toString("utf8", lineStart, lineEnd)
+        tornByteLength === 0
+          ? chunk.toString("utf8", lineStart, newlineIndex)
           : Buffer.concat([
               ...this.tornPieces,
-              chunk.subarray(0, lineEnd),
+              chunk.subarray(0, newlineIndex),
             ]).toString("utf8");
       this.tornPieces = [];
-      this.tornLength = 0;
-      this.lineNumber += 1;
+      this.tornByteLength = 0;
+      this.lineCount += 1;
       lines.push({
         text,
-        lineNumber: this.lineNumber,
-        byteOffset: chunkByteOffset + lineStart - tornLength,
-        byteLength: lineEnd + 1 - lineStart + tornLength,
+        lineNumber: this.lineCount,
+        byteOffset: chunkByteOffset + lineStart - tornByteLength,
+        byteLength: newlineIndex + 1 - lineStart + tornByteLength,
       });
-      lineStart = lineEnd + 1;
+      lineStart = newlineIndex + 1;
     }
     if (lineStart < chunk.length) {
       // Copied, not a subarray view: a view would pin the (possibly large)
       // chunk for as long as the line stays torn, and the caller may reuse
       // the chunk's memory.
-      const piece = Buffer.from(chunk.subarray(lineStart));
-      this.tornPieces.push(piece);
-      this.tornLength += piece.length;
+      const tornPiece = Buffer.from(chunk.subarray(lineStart));
+      this.tornPieces.push(tornPiece);
+      this.tornByteLength += tornPiece.length;
     }
     return lines;
   }
