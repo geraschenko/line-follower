@@ -1,7 +1,9 @@
 import assert from "node:assert/strict";
 import {
   appendFileSync,
+  mkdirSync,
   mkdtempSync,
+  realpathSync,
   renameSync,
   rmSync,
   truncateSync,
@@ -9,7 +11,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { followLines, type FollowEvent } from "./line-follower.ts";
 
@@ -17,7 +19,9 @@ import { followLines, type FollowEvent } from "./line-follower.ts";
 const options = { timeout: 5_000 };
 
 function tempFile(t: TestContext, content: string): string {
-  const dir = mkdtempSync(join(tmpdir(), "line-follower-"));
+  // The real path: a `renamed` event carries the path the system holds,
+  // and macOS's temporary directory is behind a symlink.
+  const dir = realpathSync(mkdtempSync(join(tmpdir(), "line-follower-")));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const path = join(dir, "log.jsonl");
   writeFileSync(path, content);
@@ -139,7 +143,23 @@ test(
 );
 
 // Rule 4.
-test("follows a file replaced by a rename", options, async (t) => {
+/** Windows refuses to rename a file over one that is open, so a followed
+ *  file cannot be replaced that way there (docs/platforms.md). */
+const replaceTestOptions = { ...options, skip: process.platform === "win32" };
+
+test(
+  "a rename over a followed file fails for the writer on Windows",
+  { ...options, skip: process.platform !== "win32" },
+  (t) => {
+    const path = tempFile(t, "old\n");
+    const follower = followLines(path, () => {});
+    t.after(() => follower.close());
+    writeFileSync(`${path}.tmp`, "new\n");
+    assert.throws(() => renameSync(`${path}.tmp`, path), { code: "EPERM" });
+  },
+);
+
+test("follows a file replaced by a rename", replaceTestOptions, async (t) => {
   const path = tempFile(t, "old\n");
   const r = recorder();
   const follower = followLines(path, r.onEvent);
@@ -172,21 +192,225 @@ test("follows a file replaced by a rename", options, async (t) => {
   );
 });
 
-test("reads a replaced file to its end and drops its unfinished line", (t) => {
-  const path = tempFile(t, "");
+/** Windows cannot say where an open file went (path-of-open-file.ts), so
+ *  it cannot follow a descriptor. */
+const renameTestOptions = { ...options, skip: process.platform === "win32" };
+
+/** A path in a directory other than `path`'s. */
+function pathElsewhere(path: string): string {
+  mkdirSync(join(dirname(path), "elsewhere"));
+  return join(dirname(path), "elsewhere", "moved.jsonl");
+}
+
+test(
+  "follows a file renamed to another directory without reading it again",
+  renameTestOptions,
+  (t) => {
+    // The unfinished line is completed after the rename: the bytes
+    // buffered before it are kept.
+    const path = tempFile(t, "a\npart");
+    const r = recorder();
+    const follower = followLines(path, r.onEvent, { follow: "descriptor" });
+    t.after(() => follower.close());
+    follower.drain();
+    const renamedPath = pathElsewhere(path);
+    renameSync(path, renamedPath);
+    appendFileSync(renamedPath, "ial\n");
+    follower.drain();
+    assert.deepEqual(
+      r.events.filter((e) => e.kind !== "read"),
+      [
+        {
+          kind: "line",
+          line: { text: "a", lineNumber: 1, byteOffset: 0, byteLength: 2 },
+        },
+        // The append is read first: unread bytes come before the path.
+        {
+          kind: "line",
+          line: {
+            text: "partial",
+            lineNumber: 2,
+            byteOffset: 2,
+            byteLength: 8,
+          },
+        },
+        { kind: "renamed", filePath: renamedPath },
+      ],
+    );
+  },
+);
+
+test(
+  "following the descriptor throws on Windows",
+  { ...options, skip: process.platform !== "win32" },
+  (t) => {
+    const path = tempFile(t, "a\n");
+    assert.throws(
+      () => followLines(path, () => {}, { follow: "descriptor" }),
+      /cannot say where an open file is/,
+    );
+  },
+);
+
+// On Linux the watch follows the file through a rename by itself, so this
+// passes there without the new watcher; it pins the wake where a watch is
+// bound to its path.
+test(
+  "an append to a renamed file wakes the follower",
+  renameTestOptions,
+  async (t) => {
+    const path = tempFile(t, "a\n");
+    const r = recorder();
+    const follower = followLines(path, r.onEvent, { follow: "descriptor" });
+    t.after(() => follower.close());
+    await r.until(lineWithText("a"));
+    await idle();
+    const renamedPath = pathElsewhere(path);
+    renameSync(path, renamedPath);
+    await r.until((event) => event.kind === "renamed");
+    await idle();
+    appendFileSync(renamedPath, "b\n");
+    await r.until(lineWithText("b"));
+  },
+);
+
+test(
+  "follows a second rename, and a replacement at the renamed path",
+  renameTestOptions,
+  (t) => {
+    const path = tempFile(t, "a\n");
+    const r = recorder();
+    const follower = followLines(path, r.onEvent, { follow: "descriptor" });
+    t.after(() => follower.close());
+    follower.drain();
+    const renamedPath = pathElsewhere(path);
+    renameSync(path, renamedPath);
+    follower.drain();
+    renameSync(renamedPath, path);
+    follower.drain();
+    writeFileSync(`${path}.tmp`, "new\n");
+    renameSync(`${path}.tmp`, path);
+    follower.drain();
+    assert.deepEqual(
+      r.events.filter((e) => e.kind !== "read" && e.kind !== "line"),
+      [
+        { kind: "renamed", filePath: renamedPath },
+        { kind: "renamed", filePath: path },
+        { kind: "restart", cause: "replaced" },
+      ],
+    );
+    assert.deepEqual(r.texts(), ["a", "new"]);
+  },
+);
+
+test(
+  "a follower of the path restarts on a new file there, wherever the old file went",
+  options,
+  (t) => {
+    const path = tempFile(t, "old\n");
+    const r = recorder();
+    const follower = followLines(path, r.onEvent);
+    t.after(() => follower.close());
+    follower.drain();
+    renameSync(path, pathElsewhere(path));
+    writeFileSync(path, "new\n");
+    follower.drain();
+    assert.deepEqual(
+      r.events.filter((e) => e.kind !== "read" && e.kind !== "line"),
+      [{ kind: "restart", cause: "replaced" }],
+    );
+    assert.deepEqual(r.texts(), ["old", "new"]);
+  },
+);
+
+test(
+  "a follower of the descriptor stays with the renamed file when a new file takes its path",
+  renameTestOptions,
+  (t) => {
+    const path = tempFile(t, "old\n");
+    const r = recorder();
+    const follower = followLines(path, r.onEvent, { follow: "descriptor" });
+    t.after(() => follower.close());
+    follower.drain();
+    const renamedPath = pathElsewhere(path);
+    renameSync(path, renamedPath);
+    writeFileSync(path, "new\n");
+    follower.drain();
+    appendFileSync(renamedPath, "appended\n");
+    follower.drain();
+    assert.deepEqual(
+      r.events.filter((e) => e.kind !== "read" && e.kind !== "line"),
+      [{ kind: "renamed", filePath: renamedPath }],
+    );
+    assert.deepEqual(r.texts(), ["old", "appended"]);
+  },
+);
+
+test("a rename with no new file at the path fails a follower of the path", (t) => {
+  const path = tempFile(t, "a\n");
   const r = recorder();
   const follower = followLines(path, r.onEvent);
   t.after(() => follower.close());
-  appendFileSync(path, "last\ntorn");
-  writeFileSync(`${path}.tmp`, "new\n");
-  renameSync(`${path}.tmp`, path);
   follower.drain();
-  assert.deepEqual(r.texts(), ["last", "new"]);
-  assert.deepEqual(
-    r.events.map((e) => e.kind),
-    ["line", "read", "restart", "line", "read"],
-  );
+  renameSync(path, pathElsewhere(path));
+  assert.throws(() => follower.drain(), /no longer exists/);
+  assert.equal(r.events.at(-1)?.kind, "failed");
 });
+
+test(
+  "a deleted file fails a follower of the descriptor",
+  renameTestOptions,
+  (t) => {
+    const path = tempFile(t, "a\n");
+    const r = recorder();
+    const follower = followLines(path, r.onEvent, { follow: "descriptor" });
+    t.after(() => follower.close());
+    follower.drain();
+    unlinkSync(path);
+    assert.throws(() => follower.drain(), /no longer exists/);
+    assert.equal(r.events.at(-1)?.kind, "failed");
+  },
+);
+
+test(
+  "a shorter file renamed over the path is a replacement",
+  replaceTestOptions,
+  (t) => {
+    const path = tempFile(t, "a long first line\n");
+    const r = recorder();
+    const follower = followLines(path, r.onEvent);
+    t.after(() => follower.close());
+    follower.drain();
+    writeFileSync(`${path}.tmp`, "new\n");
+    renameSync(`${path}.tmp`, path);
+    follower.drain();
+    assert.deepEqual(
+      r.events.filter((e) => e.kind === "restart"),
+      [{ kind: "restart", cause: "replaced" }],
+    );
+    assert.deepEqual(r.texts(), ["a long first line", "new"]);
+  },
+);
+
+test(
+  "reads a replaced file to its end and drops its unfinished line",
+  replaceTestOptions,
+  (t) => {
+    const path = tempFile(t, "");
+    const r = recorder();
+    const follower = followLines(path, r.onEvent);
+    t.after(() => follower.close());
+    appendFileSync(path, "last\ntorn");
+    writeFileSync(`${path}.tmp`, "new\n");
+    renameSync(`${path}.tmp`, path);
+    follower.drain();
+    assert.deepEqual(r.texts(), ["last", "new"]);
+    assert.deepEqual(
+      r.events.map((e) => e.kind),
+      ["line", "read", "restart", "line", "read"],
+    );
+  },
+);
 
 test("restarts from byte 0 after truncation", (t) => {
   const path = tempFile(t, "one\ntwo\n");

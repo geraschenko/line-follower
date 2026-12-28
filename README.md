@@ -16,6 +16,8 @@ const follower = followLines("records.jsonl", (event) => {
       break;
     case "read": // every byte before endOffset is consumed; atEnd: caught up
       break;
+    case "renamed": // only with { follow: "descriptor" }; nothing restarts
+      break;
     case "restart": // the file was replaced or truncated; lines start over
       state = emptyState();
       break;
@@ -49,20 +51,40 @@ things (based on experiments with Node on ext4):
 4. **Survive replacement.** After an atomic write (write a temp file, rename
    it over the path), a watch on the old file goes silent for good.
 
+Beyond these four, `line-follower` can follow a file that its writer
+renames while appending to it (`follow: "descriptor"`, the `renamed`
+event): the open file is still the right one, but its path is gone, and
+Node cannot say where an open file is now.
+
 ## API
 
-### `followLines(filePath, onEvent): LineFollower`
+### `followLines(filePath, onEvent, options?): LineFollower`
 
 Starts following `filePath`, which must exist; otherwise it throws. No events
 are delivered synchronously: lines arrive on the next turn of the event loop,
 or when you call `drain()`.
 
-| Event                                                   | Meaning                                                                                                       |
-| ------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------- |
-| `{ kind: "line", line }`                                | One complete line, in file order.                                                                             |
-| `{ kind: "read", endOffset, atEnd }`                    | Sent after the lines a read completed. If `endOffset` is past the last line's end, part of a line is waiting. |
-| `{ kind: "restart", cause: "replaced" \| "truncated" }` | Later lines come from byte 0 of the file now at the path, numbered from 1. Discard what you derived.          |
-| `{ kind: "failed", error }`                             | Terminal; the follower is closed. For example, the path no longer exists.                                     |
+`options.follow` says what the follower stays with when the file is
+renamed, as `tail --follow` does:
+
+- `"path"` (the default): whichever file the path names. A new file at
+  the path is a `restart`; a path that names no file is a `failed`.
+- `"descriptor"`: the file it opened. A rename is a `renamed`, whether
+  or not a new file has taken the old path. When the file has no path
+  left (it was deleted, or another file was renamed over it), the
+  follower does as for `"path"`. On Windows, which cannot say where an
+  open file is, `followLines` throws
+  ([docs/platforms.md](docs/platforms.md)). The exported constant
+  `canFollowDescriptor` says whether it works on this platform.
+
+<!-- dprint-ignore -->
+| Event                                | Meaning        |
+| -------------------------------------| -------------- |
+| `{ kind: "line", line }`             | One complete line, in file order. |
+| `{ kind: "read", endOffset, atEnd }` | Sent after the lines a read completed. If `endOffset` is past the last line's end, part of a line is waiting. |
+| `{ kind: "renamed", filePath }`      | Only with `follow: "descriptor"`, and not on Windows. The file was renamed and is followed at `filePath` from now on. Lines and offsets continue. |
+| `{ kind: "restart", cause: "replaced" \| "truncated" }` | Later lines come from byte 0 of the file now at the path, numbered from 1. Discard what you derived. |
+| `{ kind: "failed", error }`          | Terminal; the follower is closed. For example, the path no longer exists. |
 
 `atEnd` says a read reached the file's size as of that read. A backlog larger
 than one chunk arrives as several reads, and only the last has `atEnd`.
@@ -101,9 +123,16 @@ directory. Rejects with `signal.reason` when `signal` aborts, for example
 
 - **A rewrite to the same size or larger is not detected.** Only truncation
   below what has been read, or replacement by a different file, is.
-- **A path that is briefly missing fails the follower.** A rename over the
-  path never leaves it missing. But unlink-then-create, or
-  rename-away-then-create, can fail if the follower looks in between.
+- **A path that is briefly missing fails a follower of the path.** A rename
+  over the path never leaves it missing. But unlink-then-create, or
+  rename-away-then-create (log rotation), fails the follower if it looks in
+  between and is a `restart` if it looks after. On the failure, await the
+  path (`awaitFileExists`) and follow it anew.
+- **On Windows a followed file cannot be replaced by a rename.** The
+  writer's rename over the path fails with `EPERM` while the file is
+  followed ([docs/platforms.md](docs/platforms.md)).
+- **`follow: "descriptor"` works on Linux and macOS only.** On Windows
+  `followLines` throws ([docs/platforms.md](docs/platforms.md)).
 - **Untested on network filesystems,** where neither `O_APPEND` atomicity nor
   `fs.watch` events can be relied on.
 - **Synchronous reads.** Reads happen on the event loop, one chunk (1 MiB) per
@@ -115,15 +144,16 @@ As of October 2026, no package on npm follows all four rules, and none reports
 per-line byte offsets. Each package's published source was checked, not its
 README.
 
-| Package             | Mechanism              | 1. Watch first | 2. Read to EOF | 3. Byte-level line buffer           | 4. Replacement                        |
-| ------------------- | ---------------------- | -------------- | -------------- | ----------------------------------- | ------------------------------------- |
-| `@logdna/tail-file` | polling, 1 s           | n/a            | yes            | emits chunks, no splitting          | yes                                   |
-| `tail`              | `fs.watch` on the file | no             | yes            | no: decodes each block to a string  | no: waits 1 s, follows the moved file |
-| `always-tail`       | `fs.watchFile`, 5 s    | n/a            | yes            | no                                  | yes                                   |
-| `tail-file`         | `fs.watch` on the dir  | yes            | yes            | no: flushes the decoder at each EOF | yes                                   |
-| `tail-stream`       | `fs.watch` on the file | no             | mostly         | reuses one buffer                   | no                                    |
-| `fs-tail-stream`    | `fs.watch` on the file | partly         | racy           | no                                  | no                                    |
-| `nodejs-tail`       | chokidar               | no             | no             | no                                  | no                                    |
+<!-- dprint-ignore -->
+| Package          | Mechanism    | 1. Watch first | 2. Read to EOF | 3. Byte-level line buffer | 4. Replacement |
+| -----------------| ---------------------- | -------- | --------- | -------------------------- | -------------- |
+| `@logdna/tail-file` | polling, 1 s        | n/a      | yes       | emits chunks, no splitting | yes            |
+| `tail`           | `fs.watch` on the file | no       | yes       | no: decodes each block to a string | no: waits 1 s, follows the moved file |
+| `always-tail`    | `fs.watchFile`, 5 s    | n/a      | yes       | no                         | yes            |
+| `tail-file`      | `fs.watch` on the dir  | yes      | yes       | no: flushes the decoder at each EOF | yes   |
+| `tail-stream`    | `fs.watch` on the file | no       | mostly    | reuses one buffer          | no             |
+| `fs-tail-stream` | `fs.watch` on the file | partly   | racy      | no                         | no             |
+| `nodejs-tail`    | chokidar               | no       | no        | no                         | no             |
 
 `@logdna/tail-file` is correct but polls, so a line arrives up to a poll
 interval late. `tail` is the obvious candidate for a pull request instead of a
